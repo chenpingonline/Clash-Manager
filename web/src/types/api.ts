@@ -261,6 +261,9 @@ export interface ConnectionItem {
     host?: string
     destinationIP?: string
     destinationPort?: string | number
+    sourceIP?: string
+    sourcePort?: string | number
+    network?: string
     process?: string
   }
 }
