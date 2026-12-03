@@ -88,7 +88,7 @@ func (g *gateway) handleSystemAPI(w http.ResponseWriter, r *http.Request, reques
 		g.writeAppUpdateStatus(w, r, true)
 	case requestPath == "/api/app/update/status" && r.Method == http.MethodGet:
 		g.writeAppInstallStatus(w, r)
-	case requestPath == "/api/app/update" && r.Method == http.MethodPost:
+	case (requestPath == "/api/app/update" || requestPath == "/api/app/update/clear") && r.Method == http.MethodPost:
 		if !g.appUpdateRequestAllowed(r) {
 			writeJSON(w, 403, map[string]string{"error": "拒绝跨站请求"})
 			return true
@@ -97,7 +97,11 @@ func (g *gateway) handleSystemAPI(w http.ResponseWriter, r *http.Request, reques
 		if !decodeJSONBody(w, r, &body) {
 			return true
 		}
-		g.forwardHelper(w, r, http.MethodPost, "/app/update/start", body, 15*time.Second)
+		helperPath := "/app/update/start"
+		if requestPath == "/api/app/update/clear" {
+			helperPath = "/app/update/clear"
+		}
+		g.forwardHelper(w, r, http.MethodPost, helperPath, body, 15*time.Second)
 	case requestPath == "/api/network/tun/state" && r.Method == http.MethodGet:
 		g.writeTunState(w, r)
 	case requestPath == "/api/network/tun/state/stream" && r.Method == http.MethodGet:

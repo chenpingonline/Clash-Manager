@@ -112,4 +112,20 @@ describe('app installation', () => {
     expect(update.status.value.error).toBe('upgrade failed')
   })
 
+  it('retains an unresolved task and clears only the acknowledged failure', async () => {
+    const { useAppInstall } = await import('./useAppInstall')
+    const update = useAppInstall()
+    const failed = { supported: true, csrfToken: 'fresh', status: { stage: 'error', targetVersion: '1.7.3', updatedAt: 42, outcomeUnknown: true } }
+    mocks.api.mockResolvedValue(failed)
+    await update.refresh()
+    await update.start('v1.7.4')
+    expect(mocks.api.mock.calls.every(([path]) => path === '/api/app/update/status')).toBe(true)
+    mocks.api.mockResolvedValueOnce(failed).mockResolvedValueOnce({ supported: true, status: { stage: 'idle' } })
+    await update.clearFailure(true)
+    const [, request] = mocks.api.mock.calls.find(([path]) => path === '/api/app/update/clear')!
+    expect(new Headers(request.headers).get('X-Clash-App-Update-Token')).toBe('fresh')
+    expect(JSON.parse(request.body)).toEqual({ confirmed: true, targetVersion: '1.7.3', updatedAt: 42 })
+    expect(update.status.value.stage).toBe('idle')
+  })
+
 })

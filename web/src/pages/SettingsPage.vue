@@ -157,7 +157,7 @@ const netSave = useAutosave<NetworkSettingsResponse>('/api/network/settings', { 
   }
 } }), dnsSave = useAutosave<NetworkSettingsResponse>('/api/network/settings', { onSaved: result => { if (typeof result.settings?.dnsEnabled === 'boolean') network.dnsEnabled = result.settings.dnsEnabled } }), behaviorSave = useAutosave('/api/settings')
 const { available: appUpdateAvailable, info: appUpdate, applyResult: applyAppUpdateResult, check: checkAppUpdateNotice, setEnabled: setAppUpdateNoticeEnabled } = useAppUpdateNotice()
-const { status: appInstall, supported: appInstallSupported, reason: appInstallReason, disconnected: appInstallDisconnected, active: appInstallActive, progressVisible: appInstallProgressVisible, refresh: refreshAppInstall, start: startAppInstall } = useAppInstall()
+const { status: appInstall, supported: appInstallSupported, reason: appInstallReason, disconnected: appInstallDisconnected, active: appInstallActive, progressVisible: appInstallProgressVisible, refresh: refreshAppInstall, start: startAppInstall, clearing: clearingAppInstall, clearFailure } = useAppInstall()
 const appInstallMessage = computed(() => appInstallDisconnected.value ? '正在等待应用重新连接…' : ({ idle: '', queued: '正在准备更新…', downloading: '正在下载更新…', verifying: '正在校验更新包…', installing: '正在安装更新，应用会短暂断开…', restarting: '正在启动新版应用…', success: '更新完成', error: '更新失败' })[appInstall.value.stage])
 const envSave = useAutosave<ProxyEnvironmentResponse>('/api/system/proxy-environment', { onSaved: result => { environment.value = result } })
 const netState = netSave.state, netMessage = netSave.message, dnsState = dnsSave.state, dnsMessage = dnsSave.message, behaviorState = behaviorSave.state, behaviorMessage = behaviorSave.message, envState = envSave.state, envMessage = envSave.message
@@ -484,7 +484,10 @@ const resources = createSettingsLoader({
   },
   update: async signal => {
     applyAppUpdateResult(await readSettings<AppUpdateInfo>('/api/app/update-info', signal))
-    if (runtime.value.capabilities.appUpdates) void refreshAppInstall()
+    if (runtime.value.capabilities.appUpdates) {
+      void refreshAppInstall()
+      if (appUpdate.value.updateAvailable) void checkAppUpdateNotice().catch(() => undefined)
+    }
   },
   logDisplay: signal => loadLogDisplayLimit(signal),
   icons: async signal => {
@@ -584,6 +587,17 @@ async function checkAppUpdate() {
   } catch (cause) { notify(errorMessage(cause), true) }
   finally { busy.value = '' }
 }
+async function clearAppInstallFailure() {
+  const confirmed = appInstall.value.outcomeUnknown === true
+  if (confirmed && !confirm(t('请先在飞牛应用中心确认没有正在进行的升级任务。确认后清除上次更新记录？'))) return
+  try {
+    await clearFailure(confirmed)
+    if (appInstall.value.stage === 'idle') await checkAppUpdate()
+  } catch (cause) {
+    notify(errorMessage(cause), true)
+    await refreshAppInstall()
+  }
+}
 function openAppUpdate() {
   const url = appUpdate.value.latest?.asset?.url || appUpdate.value.latest?.htmlUrl
   if (!url) return notify('未找到可用的更新下载地址', true)
@@ -591,7 +605,15 @@ function openAppUpdate() {
 }
 async function installAppUpdate() {
   const target = appUpdate.value.latest?.tag
-  if (!target || appInstallActive.value) return
+  if (!target || appInstallActive.value || appInstall.value.outcomeUnknown || clearingAppInstall.value) return
+  if (appInstall.value.stage === 'error') {
+    busy.value = 'app-update'
+    try {
+      const latest = await checkAppUpdateNotice()
+      if (!latest.updateAvailable || latest.latest?.tag !== target) return
+    } catch (cause) { notify(errorMessage(cause), true); return }
+    finally { busy.value = '' }
+  }
   await startAppInstall(target)
 }
 type CoreUpdateInfo = { updateAvailable?: boolean; currentVersion?: string; canRestartService?: boolean; latest?: { tag?: string } }
@@ -962,9 +984,9 @@ onBeforeUnmount(() => window.removeEventListener('focus', refreshLogDisplayOnFoc
                 </template>
               </div>
               <div class="update-row-actions">
-                <button v-if="appUpdate.updateAvailable && appInstallSupported !== false" :disabled="appInstallActive || appInstallSupported !== true" @click="installAppUpdate">{{ t(appInstallActive ? '更新中…' : appInstall.stage === 'error' ? '重试更新' : '立即更新') }}</button>
-                <button v-else-if="appUpdate.updateAvailable" @click="openAppUpdate">{{ t("下载更新") }}</button>
-                <button v-else class="ghost" :disabled="busy === 'app-update' || appInstallActive" @click="checkAppUpdate">{{ t(busy === 'app-update' ? '检查中…' : '检查更新') }}</button>
+                <button v-if="appUpdate.updateAvailable && appInstallSupported !== false && !appInstall.outcomeUnknown" :disabled="appInstallActive || clearingAppInstall || busy === 'app-update' || appInstallSupported !== true" @click="installAppUpdate">{{ t(appInstallActive ? '更新中…' : appInstall.stage === 'error' && appInstall.targetVersion?.replace(/^v/, '') === latestAppVersion ? '重试更新' : '立即更新') }}</button>
+                <button v-else-if="appUpdate.updateAvailable && appInstallSupported === false" @click="openAppUpdate">{{ t("下载更新") }}</button>
+                <button class="ghost" :disabled="busy === 'app-update' || appInstallActive || clearingAppInstall" @click="checkAppUpdate">{{ t(busy === 'app-update' ? '检查中…' : '检查更新') }}</button>
                 <a class="app-update-github" href="https://github.com/chenpingonline/Clash-for-fnos" target="_blank" rel="noopener noreferrer" :aria-label="t('打开 Clash for fnOS GitHub 仓库')" :title="t('GitHub 仓库')">
                   <svg viewBox="0 0 24 24" aria-hidden="true">
                     <path d="M12 .3a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2.3c-3.3.7-4-1.4-4-1.4-.5-1.4-1.3-1.8-1.3-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-5.9 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.4 11.4 0 0 1 6 0C17 4.9 18 5.2 18 5.2c.7 1.7.3 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .3Z" />
@@ -973,12 +995,15 @@ onBeforeUnmount(() => window.removeEventListener('focus', refreshLogDisplayOnFoc
               </div>
             </div>
             <div v-if="runtime.capabilities.appUpdates && appInstallProgressVisible" class="app-install-progress" role="status" aria-live="polite">
-              <div class="app-install-progress-head"><strong>{{ t(appInstallMessage) }}</strong><span v-if="appInstallActive">{{ appInstall.progress }}%</span></div>
+              <div class="app-install-progress-head"><strong>{{ t(appInstall.outcomeUnknown ? '上次升级结果未确认' : appInstallMessage) }}<template v-if="appInstall.stage === 'error' && appInstall.targetVersion"> · v{{ appInstall.targetVersion.replace(/^v/, '') }}</template></strong><span v-if="appInstallActive">{{ appInstall.progress }}%</span></div>
               <progress v-if="appInstallActive" :value="appInstall.progress" max="100" :aria-label="t('应用更新进度')" />
               <small v-if="appInstall.stage === 'downloading' && appInstall.total">{{ formatBytes(appInstall.downloaded || 0) }} / {{ formatBytes(appInstall.total) }}</small>
               <p v-if="appInstall.error" class="local-warning">{{ t(appInstall.error) }}</p>
               <small v-if="appInstallActive">{{ t('更新期间请勿关闭 NAS，完成后页面会自动重新加载。') }}</small>
-              <button v-if="appInstall.stage === 'error'" class="changelog-link" @click="openAppUpdate">{{ t('下载 FPK 手动安装') }}</button>
+              <div v-if="appInstall.stage === 'error'" class="install-recovery-actions">
+                <button class="ghost" :disabled="clearingAppInstall || busy === 'app-update' || appInstallActive" @click="clearAppInstallFailure">{{ t('清除更新记录') }}</button>
+                <button v-if="appUpdate.updateAvailable" class="changelog-link" @click="openAppUpdate">{{ t('下载 FPK 手动安装') }}</button>
+              </div>
             </div>
             <p v-if="appInstallReason && runtime.capabilities.appUpdates" class="hint">{{ t(appInstallReason) }}</p>
             <div v-if="runtime.capabilities.appUpdates" class="app-update-preference">
@@ -998,6 +1023,7 @@ onBeforeUnmount(() => window.removeEventListener('focus', refreshLogDisplayOnFoc
 </template>
 
 <style scoped>
+.install-recovery-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .log-display-settings { margin: 0 0 24px; }
 .log-display-settings .section-head { margin-bottom: 10px; }
 .log-display-row { display: flex; align-items: center; justify-content: space-between; gap: 20px; max-width: 360px; }

@@ -3,6 +3,7 @@ package appupdate
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,6 +38,7 @@ func (e *centerError) Error() string {
 }
 
 var errUpgradeUnknown = errors.New("应用中心升级结果尚未确认，请先在应用中心检查任务，勿重复提交")
+var errVerificationExpired = errors.New("飞牛应用中心要求重新验证安装包（10900），请在应用内重试更新")
 
 func newAppCenter(socket string) *appCenter {
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -101,6 +103,9 @@ func (c *appCenter) call(ctx context.Context, route string, payload any, out any
 		return errors.New("应用中心接口没有返回业务状态码")
 	}
 	if *envelope.Code != 0 {
+		if *envelope.Code == 10900 && (route == "/rpc/v1/update/task" || route == "/rpc/v1/common/status") {
+			return errVerificationExpired
+		}
 		return &centerError{code: *envelope.Code, message: envelope.Message}
 	}
 	if out != nil {
@@ -222,6 +227,12 @@ func (c *appCenter) upgrade(ctx context.Context, filename, target string, record
 		return fmt.Errorf("应用中心返回的包类型 %q 无效", staged.PackageType)
 	}
 	var info struct {
+		TaskID       string `json:"taskId"`
+		Verification *struct {
+			Status               string `json:"status"`
+			Fingerprint          string `json:"fingerprint"`
+			RequiresConfirmation *bool  `json:"requiresConfirmation"`
+		} `json:"packageVerification"`
 		Wizard struct {
 			Volume    int  `json:"installedVolumeID"`
 			HasWizard bool `json:"hasWizard"`
@@ -231,20 +242,39 @@ func (c *appCenter) upgrade(ctx context.Context, filename, target string, record
 	if err := c.call(ctx, "/rpc/v1/update/info", update, &info); err != nil {
 		return fmt.Errorf("应用中心升级前检查失败: %w", err)
 	}
+	if info.TaskID != "" {
+		if err := recordTask(info.TaskID); err != nil {
+			return fmt.Errorf("%w: 无法保存已有升级任务 ID: %v", errUpgradeUnknown, err)
+		}
+		return c.waitUpgrade(ctx, info.TaskID, target)
+	}
 	if info.Wizard.Volume <= 0 {
 		return errors.New("应用中心未能确认现有应用所在存储卷，已中止升级")
 	}
 	if info.Wizard.HasWizard {
 		return errors.New("此版本需要填写升级向导，请通过飞牛应用中心安装")
 	}
-	update["systemParameters"] = map[string]any{"agreedToProtocol": true, "installVolumeID": info.Wizard.Volume, "dataVolumeId": info.Wizard.Volume, "immediateStart": true}
+	params := map[string]any{"agreedToProtocol": true, "installVolumeID": info.Wizard.Volume, "dataVolumeId": info.Wizard.Volume, "immediateStart": true}
+	if v := info.Verification; v != nil {
+		// Bind the update to the exact package fnOS verified. Never acknowledge
+		// an unsigned package or a platform warning on the user's behalf.
+		if v.Status != "verified" || v.RequiresConfirmation == nil || *v.RequiresConfirmation {
+			return errors.New("飞牛尚未验证此更新包或要求额外确认，已停止安装")
+		}
+		fingerprint, err := hex.DecodeString(v.Fingerprint)
+		if err != nil || len(fingerprint) != 32 {
+			return errors.New("飞牛未返回有效的更新包验证指纹，请重试更新")
+		}
+		params["signatureConfirmation"] = v.Fingerprint
+	}
+	update["systemParameters"] = params
 	update["customParameters"] = []any{}
 	var task struct {
 		ID string `json:"taskId"`
 	}
 	if err := c.call(ctx, "/rpc/v1/update/task", update, &task); err != nil {
 		var rejected *centerError
-		if errors.As(err, &rejected) {
+		if errors.Is(err, errVerificationExpired) || errors.As(err, &rejected) {
 			return err
 		}
 		return fmt.Errorf("%w: %v", errUpgradeUnknown, err)
@@ -265,6 +295,9 @@ func (c *appCenter) waitUpgrade(ctx context.Context, id, target string) error {
 	for {
 		var task centerTask
 		err := c.call(ctx, "/rpc/v1/common/status", map[string]any{"taskId": id}, &task)
+		if errors.Is(err, errVerificationExpired) {
+			return err
+		}
 		if err != nil {
 			if outage.IsZero() {
 				outage = time.Now()

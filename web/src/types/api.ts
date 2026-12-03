@@ -388,6 +388,7 @@ export interface AppUpdateInfo {
 }
 
 export interface AppInstallStatus {
+  outcomeUnknown?: boolean
   stage: 'idle' | 'queued' | 'downloading' | 'verifying' | 'installing' | 'restarting' | 'success' | 'error'
   targetVersion?: string
   progress: number

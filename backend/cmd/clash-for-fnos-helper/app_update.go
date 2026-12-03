@@ -70,6 +70,24 @@ func (h *helper) appUpdateStatus() (map[string]any, error) {
 	return map[string]any{"supported": available, "reason": reason, "status": status}, nil
 }
 
+func (h *helper) clearAppUpdate(ctx context.Context, body map[string]any) (any, error) {
+	h.appUpdateMu.Lock()
+	defer h.appUpdateMu.Unlock()
+	if supported, reason := appUpdateAvailability(); !supported {
+		return nil, errors.New(reason)
+	}
+	if err := appupdate.Prepare(appupdate.StateDir); err != nil {
+		return nil, err
+	}
+	at, _ := body["updatedAt"].(float64)
+	confirmed, _ := body["confirmed"].(bool)
+	status, err := appupdate.ClearFailedStatus(ctx, appupdate.StateDir, stringField(body, "targetVersion"), int64(at), confirmed)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"supported": true, "status": status}, nil
+}
+
 func appUpdateCommand(worker, target, current, varDir string) *exec.Cmd {
 	return exec.Command("systemd-run", "--quiet", "--collect", "--unit="+appupdate.UnitName, "--property=Type=exec", "--property=RuntimeMaxSec=1800", "--property=UMask=0077", "--", worker, "--app-update-worker", target, current, varDir)
 }

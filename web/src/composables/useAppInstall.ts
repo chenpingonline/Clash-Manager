@@ -8,6 +8,7 @@ const supported = ref<boolean | null>(null)
 const reason = ref('')
 const disconnected = ref(false)
 const submitting = ref(false)
+const clearing = ref(false)
 let csrfToken = ''
 const activeStages = ['queued', 'downloading', 'verifying', 'installing', 'restarting']
 const active = computed(() => submitting.value || activeStages.includes(status.value.stage) || (status.value.stage === 'success' && disconnected.value))
@@ -62,7 +63,7 @@ async function refresh() {
 }
 
 async function start(version: string) {
-  if (active.value || supported.value !== true) return
+  if (active.value || clearing.value || supported.value !== true) return
   submitting.value = true
   disconnected.value = false
   startedAt = Date.now()
@@ -70,7 +71,7 @@ async function start(version: string) {
     // Read current status and the process nonce, without checking GitHub again.
     const current = await api<AppInstallResponse>('/api/app/update/status', { signal: AbortSignal.timeout(5000) })
     apply(current)
-    if (!current.supported) return
+    if (!current.supported || current.status.outcomeUnknown) return
     if (activeStages.includes(current.status.stage)) { schedule(); return }
     const request = jsonRequest('POST', { version })
     const headers = new Headers(request.headers)
@@ -82,12 +83,31 @@ async function start(version: string) {
     // Reconcile its persisted state before allowing a retry.
     try {
       const result = await api<AppInstallResponse>('/api/app/update/status', { signal: AbortSignal.timeout(5000) })
+      if (result.status.stage === 'error') { apply(result); return }
       if (activeStages.includes(result.status.stage) && result.status.targetVersion?.replace(/^v/, '') === version.replace(/^v/, '')) { apply(result); schedule(); return }
     } catch { /* show the original request error */ }
     status.value = { stage: 'error', progress: 0, targetVersion: version, error: errorMessage(cause) }
   } finally { submitting.value = false }
 }
 
+async function clearFailure(confirmed: boolean) {
+  if (active.value || clearing.value || status.value.stage !== 'error') return
+  const previous = status.value
+  clearing.value = true
+  try {
+    const current = await api<AppInstallResponse>('/api/app/update/status', { signal: AbortSignal.timeout(5000) })
+    apply(current)
+    if (active.value) { startedAt = Date.now(); schedule(); return }
+    if (current.status.stage === 'idle') return
+    if (current.status.stage !== 'error' || previous.updatedAt !== current.status.updatedAt ||
+        previous.targetVersion !== current.status.targetVersion) throw new Error('更新状态已变化，请刷新后重试')
+    const request = jsonRequest('POST', { targetVersion: previous.targetVersion, updatedAt: previous.updatedAt, confirmed })
+    const headers = new Headers(request.headers)
+    headers.set('X-Clash-App-Update-Token', csrfToken)
+    apply(await api<AppInstallResponse>('/api/app/update/clear', { ...request, headers, signal: AbortSignal.timeout(20000) }))
+  } finally { clearing.value = false }
+}
+
 export function useAppInstall() {
-  return { status, supported, reason, disconnected, active, progressVisible, refresh, start }
+  return { status, supported, reason, disconnected, active, progressVisible, refresh, start, clearing, clearFailure }
 }

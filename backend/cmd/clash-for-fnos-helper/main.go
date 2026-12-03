@@ -177,6 +177,8 @@ func (h *helper) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var result any
 	var err error
 	switch path {
+	case "/app/update/clear":
+		result, err = h.clearAppUpdate(r.Context(), body)
 	case "/app/update/start":
 		result, err = h.startAppUpdate(body)
 	case "/logs/reload":
