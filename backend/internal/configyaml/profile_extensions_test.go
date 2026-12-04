@@ -86,6 +86,28 @@ func TestScriptCanAppendProxyLikeClashVerge(t *testing.T) {
 	}
 }
 
+func TestVergeOverridePreservesSourceMergeSemantics(t *testing.T) {
+	raw := []byte("dns: {enable: true, nameserver-policy: {old.invalid: system}}\nhosts: {old.invalid: 192.0.2.1}\nrules: ['MATCH,DIRECT']\n")
+	global := map[string]string{"override": "DNS: {nameserver-policy: {new.invalid: system}}\n"}
+	local := map[string]string{"override": "HOSTS: {new.invalid: 192.0.2.2}\n"}
+	output, err := ApplyVergeExtensionChain(raw, "fixture", global, local, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		DNS   map[string]any
+		Hosts map[string]string
+	}
+	if err := yaml.Unmarshal(output, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.DNS["enable"] != true ||
+		!reflect.DeepEqual(result.DNS["nameserver-policy"], map[string]any{"new.invalid": "system"}) ||
+		!reflect.DeepEqual(result.Hosts, map[string]string{"new.invalid": "192.0.2.2"}) {
+		t.Fatalf("unexpected Verge DNS or hosts: %+v", result)
+	}
+}
+
 func TestProfileExtensionChainMatchesClashVergeOrder(t *testing.T) {
 	raw := []byte("marker: raw\nproxies: []\nproxy-groups:\n  - name: select\n    type: select\n    proxies: [DIRECT]\nsettings:\n  base: true\n")
 	globalExtensions := map[string]string{

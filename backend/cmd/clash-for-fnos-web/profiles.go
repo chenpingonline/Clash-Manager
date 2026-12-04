@@ -45,6 +45,8 @@ type profile struct {
 	ETag              string         `json:"etag,omitempty"`
 	LastModified      string         `json:"lastModified,omitempty"`
 	ContentSHA256     string         `json:"contentSha256,omitempty"`
+
+	Verge *vergeImportSource `json:"verge,omitempty"`
 }
 
 type profileState struct {
@@ -145,7 +147,7 @@ func (g *gateway) publicProfile(item *profile, current *string) map[string]any {
 		ua = g.vergeRelease.current()
 	}
 	isCurrent := current != nil && *current == item.ID
-	return map[string]any{
+	result := map[string]any{
 		"id": item.ID, "name": item.Name, "url": item.URL, "type": typeName,
 		"sourcePath": nullableString(item.SourcePath), "autoUpdate": item.AutoUpdate,
 		"autoApply": item.AutoApply, "intervalMinutes": item.IntervalMinutes,
@@ -153,6 +155,10 @@ func (g *gateway) publicProfile(item *profile, current *string) map[string]any {
 		"subscriptionInfo": nullableMap(item.SubscriptionInfo), "profileWebPageUrl": nullableValue(item.ProfileWebPageURL),
 		"userAgent": ua, "customUserAgent": item.UserAgent, "lastDownload": nullableMap(item.LastDownload), "current": isCurrent,
 	}
+	if item.Verge != nil {
+		result["vergePending"] = item.Verge.Pending
+	}
+	return result
 }
 
 func nullableString(value string) any {
@@ -184,6 +190,10 @@ func findProfile(state *profileState, id string) *profile {
 }
 
 func (g *gateway) handleProfilesAPI(w http.ResponseWriter, r *http.Request, requestPath string) bool {
+	if r.Method == http.MethodPost && (requestPath == "/api/profiles/verge/preview" || requestPath == "/api/profiles/verge/import") {
+		g.handleVergeImport(w, r, requestPath == "/api/profiles/verge/import")
+		return true
+	}
 	if requestPath == "/api/profiles/default-user-agent" && r.Method == http.MethodGet {
 		writeJSON(w, 200, map[string]string{"userAgent": g.vergeRelease.resolve(r.Context())})
 		return true
@@ -334,6 +344,25 @@ func (g *gateway) handleProfilesAPI(w http.ResponseWriter, r *http.Request, requ
 			writeJSON(w, 404, map[string]string{"error": "配置不存在"})
 			return true
 		}
+		if item.Verge != nil && item.Verge.Pending && (operation == "activate" || operation == "apply-system") {
+			var confirmation struct {
+				Confirm bool `json:"confirm"`
+			}
+			if r.Body == nil || r.ContentLength == 0 {
+				g.profileMu.Unlock()
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "请确认启用 Verge 迁移的订阅及覆写"})
+				return true
+			}
+			if !decodeJSONBody(w, r, &confirmation) {
+				g.profileMu.Unlock()
+				return true
+			}
+			if !confirmation.Confirm {
+				g.profileMu.Unlock()
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "请确认启用 Verge 迁移的订阅及覆写"})
+				return true
+			}
+		}
 		if operation == "update-activate" && (state.Current == nil || *state.Current != item.ID) {
 			g.profileMu.Unlock()
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "只能更新并应用当前正在使用的订阅"})
@@ -473,7 +502,8 @@ func (g *gateway) handleProfileExtensionAPI(w http.ResponseWriter, r *http.Reque
 	g.profileMu.Lock()
 	defer g.profileMu.Unlock()
 	state, err := g.readProfiles()
-	if err != nil || findProfile(&state, id) == nil {
+	item := findProfile(&state, id)
+	if err != nil || item == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "配置不存在"})
 		return true
 	}
@@ -489,6 +519,10 @@ func (g *gateway) handleProfileExtensionAPI(w http.ResponseWriter, r *http.Reque
 			Apply   bool   `json:"apply"`
 		}
 		if !decodeJSONBody(w, r, &body) {
+			return true
+		}
+		if body.Apply && item.Verge != nil && item.Verge.Pending {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "请确认启用 Verge 迁移的订阅及覆写"})
 			return true
 		}
 		if err = configyaml.ValidateExtension(kind, body.Content); err != nil {
@@ -858,6 +892,11 @@ func (g *gateway) activateProfileLocked(ctx context.Context, state *profileState
 	current := item.ID
 	state.Current = &current
 	item.LastError = nil
+	if item.Verge != nil {
+		source := *item.Verge
+		source.Pending = false
+		item.Verge = &source
+	}
 	if err := g.writeProfiles(*state); err != nil {
 		return nil, err
 	}
@@ -1418,12 +1457,16 @@ func (g *gateway) independentProfileContent(item *profile, content []byte) ([]by
 	if err != nil {
 		return nil, fmt.Errorf("读取订阅增强失败: %w", err)
 	}
-	globalExtensions, err := g.readProfileExtensions("_global")
+	globalExtensions, err := g.readEffectiveGlobalExtensions(item)
 	if err != nil {
-		return nil, fmt.Errorf("读取全局增强失败: %w", err)
+		return nil, err
 	}
 	if len(extensions) > 0 || len(globalExtensions) > 0 {
-		content, err = configyaml.ApplyProfileExtensionChain(content, item.Name, globalExtensions, extensions)
+		if item.Verge == nil {
+			content, err = configyaml.ApplyProfileExtensionChain(content, item.Name, globalExtensions, extensions)
+		} else {
+			content, err = configyaml.ApplyVergeExtensionChain(content, item.Name, globalExtensions, extensions, item.Verge.Global["override"] != "")
+		}
 		if err != nil {
 			return nil, fmt.Errorf("应用配置增强失败: %w", err)
 		}

@@ -52,7 +52,7 @@ func (g *gateway) ruleImportSnapshot(id string) ([]byte, string, map[string]stri
 	if err != nil {
 		return nil, "", nil, nil, "", err
 	}
-	global, err := g.readProfileExtensions("_global")
+	global, err := g.readEffectiveGlobalExtensions(item)
 	if err != nil {
 		return nil, "", nil, nil, "", err
 	}
@@ -239,6 +239,17 @@ func (g *gateway) saveRuleImport(w http.ResponseWriter, r *http.Request, id stri
 	if len(preview.Warnings) > 0 && !body.Acknowledge {
 		writeJSON(w, 400, map[string]string{"error": "请确认已阅读导入提示及未导入的条目"})
 		return
+	}
+	if body.Apply {
+		state, err := g.readProfiles()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取现有订阅失败"})
+			return
+		}
+		if item := findProfile(&state, id); item != nil && item.Verge != nil && item.Verge.Pending {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "请确认启用 Verge 迁移的订阅及覆写"})
+			return
+		}
 	}
 	g.jobMu.Lock()
 	active := g.profileJobs[g.activeJobs[id]]
