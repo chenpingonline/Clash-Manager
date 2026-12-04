@@ -9,6 +9,7 @@ import ConfigErrorNotice from '@/components/ConfigErrorNotice.vue'
 import { describeConfigError } from '@/services/config-error'
 import ProfileExtensionEditor from '@/components/ProfileExtensionEditor.vue'
 import RuleImportModal from '@/components/RuleImportModal.vue'
+import VergeImportModal from '@/components/VergeImportModal.vue'
 import { api, errorMessage, isAbortError, jsonRequest } from '@/services/api'
 import { formatBytes, formatTime, normalizeSubscriptionInfo } from '@/services/format'
 import { streamProfileJob } from '@/services/profile-jobs'
@@ -26,6 +27,7 @@ const profileJobs = reactive<Record<string, ProfileJob>>({})
 const extensionProfile = ref<ProfileItem | null>(null), extensionKind = ref<ProfileExtensionKind | null>(null)
 const extensionGlobal = ref(false)
 const ruleImportOpen = ref(false), ruleImportProfile = ref<ProfileItem | null>(null)
+const vergeImportOpen = ref(false)
 function openRuleImport(item?: ProfileItem) {
   closeEditMenu()
   ruleImportProfile.value = item || null
@@ -181,7 +183,8 @@ async function importNas(candidate: LocalConfigCandidate, apply: boolean) {
 async function runProfileJob(item: ProfileItem, operation: 'update' | 'activate') {
   busyId.value = `${operation}-${item.id}`
   try {
-    let job = await api<ProfileJob>(`/api/profiles/${item.id}/${operation}`, { method: 'POST' })
+    const request = operation === 'activate' && item.vergePending ? jsonRequest('POST', { confirm: true }) : { method: 'POST' }
+    let job = await api<ProfileJob>(`/api/profiles/${item.id}/${operation}`, request)
     if (!job.jobId) throw new Error('未获取到后台任务')
     profileJobs[item.id] = job
     const controller = new AbortController()
@@ -208,7 +211,10 @@ async function extensionSaved() {
   await loadProfiles()
 }
 function update(item: ProfileItem) { return runProfileJob(item, 'update') }
-function activate(item: ProfileItem) { return runProfileJob(item, 'activate') }
+function activate(item: ProfileItem) {
+  if (item.vergePending && !confirm(t('确认启用此订阅及其绑定的 Verge 覆写？'))) return
+  return runProfileJob(item, 'activate')
+}
 async function remove(item: ProfileItem) {
   if (!confirm(t('确定删除这个配置吗？'))) return
   try { await api(`/api/profiles/${item.id}`, { method: 'DELETE' }); notify('已删除'); await loadProfiles() }
@@ -229,7 +235,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="card section"><div class="actions"><button class="small" @click="openRemote()">{{ t("添加订阅") }}</button><button class="ghost small" @click="modal = 'file'">{{ t("从当前电脑导入 YAML") }}</button><button class="ghost small" @click="openRuleImport()">{{ t('导入规则集') }}</button></div><p class="profile-source-note">{{ t("订阅可包含节点、代理组和分流规则。软件默认不会额外添加代理组或分流规则；你设置的订阅增强和全局增强也会参与生成最终配置。") }}</p></div>
+  <div class="card section"><div class="actions"><button class="small" @click="openRemote()">{{ t("添加订阅") }}</button><button class="ghost small" @click="modal = 'file'">{{ t("从当前电脑导入 YAML") }}</button><button class="ghost small" @click="vergeImportOpen = true">{{ t('从 Verge 迁移') }}</button><button class="ghost small" @click="openRuleImport()">{{ t('导入规则集') }}</button></div><p class="profile-source-note">{{ t("订阅可包含节点、代理组和分流规则。软件默认不会额外添加代理组或分流规则；你设置的订阅增强和全局增强也会参与生成最终配置。") }}</p></div>
   <div class="card section">
     <div class="section-head"><div><h2>{{ t("配置列表") }}</h2></div></div>
     <AsyncState :loading="loading" :error="t(error)">
@@ -238,6 +244,7 @@ onBeforeUnmount(() => {
           <div>
             <div class="profile-title-line">
               <div class="profile-name">{{ item.name }}</div><span v-if="item.current" class="profile-current-badge">{{ t("当前使用") }}</span>
+              <span v-else-if="item.vergePending" class="tag">{{ t('待启用') }}</span>
             </div>
             <div class="profile-meta">{{ t(item.type === 'remote' ? '远程订阅' : '本地配置') }} {{ t("· 更新：") }}{{ t(formatTime(item.updatedAt)) }}</div>
             <div v-if="downloadText(item)" class="download-info" :class="item.lastDownload?.method === 'failed' ? 'bad' : 'good'">{{ downloadText(item) }}</div>
@@ -258,7 +265,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="actions">
             <button v-if="item.type === 'remote'" class="ghost small" :disabled="Boolean(busyId)" @click="update(item)">{{ t(busyId === `update-${item.id}` ? '处理中…' : '更新') }}</button>
-            <button class="success small" :disabled="Boolean(busyId)" @click="activate(item)">{{ t(busyId === `activate-${item.id}` ? '应用中…' : item.current ? '重新应用' : '应用') }}</button>
+            <button class="success small" :disabled="Boolean(busyId)" @click="activate(item)">{{ t(busyId === `activate-${item.id}` ? '应用中…' : item.vergePending ? '启用迁移' : item.current ? '重新应用' : '应用') }}</button>
             <div class="profile-edit-menu">
               <button type="button" class="ghost small profile-edit-trigger" :aria-label="t('更多操作 · {arg0}', { arg0: item.name })" aria-haspopup="menu" :aria-expanded="openEditMenuId === item.id" @click="toggleEditMenu(item)">
                 <span>{{ t("更多") }}</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m5 6 3 3 3-3" /></svg>
@@ -342,6 +349,7 @@ onBeforeUnmount(() => {
   <BaseModal :open="modal === 'file'" :title="t('从当前电脑导入 YAML')" @close="modal = null"><div class="hint" style="margin-bottom:12px">{{ t("这里选择的是当前浏览器所在电脑上的文件；服务端本机配置请使用页面底部的自动扫描。") }}</div><div class="field"><label for="profile-file-name">{{ t("名称") }}</label><input id="profile-file-name" v-model="fileName"></div><div class="field" style="margin-top:10px"><label for="profile-file-input">{{ t("选择文件") }}</label><input id="profile-file-input" type="file" accept=".yaml,.yml,.txt" @change="selectedFile = ($event.target as HTMLInputElement).files?.[0] || null"></div><div class="actions" style="margin-top:16px"><button :disabled="busyId === 'file'" @click="importFile">{{ t(busyId === 'file' ? '处理中…' : '导入') }}</button><button class="ghost" @click="modal = null">{{ t("取消") }}</button></div></BaseModal>
   <ProfileExtensionEditor :open="Boolean(extensionKind && (extensionGlobal || extensionProfile))" :profile="extensionProfile" :kind="extensionKind" :global="extensionGlobal" @saved="extensionSaved" @close="closeExtension" />
   <RuleImportModal :open="ruleImportOpen" :profile="ruleImportProfile" @close="ruleImportOpen = false" @saved="loadProfiles" />
+  <VergeImportModal :open="vergeImportOpen" @close="vergeImportOpen = false" @saved="loadProfiles" />
 </template>
 
 <style scoped>

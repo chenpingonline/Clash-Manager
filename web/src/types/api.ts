@@ -199,6 +199,7 @@ export interface ProfileItem {
   intervalMinutes?: number
   autoUpdate?: boolean
   autoApply?: boolean
+  vergePending?: boolean
   subscriptionInfo?: unknown
   lastDownload?: DownloadInfo
 }

@@ -83,7 +83,7 @@ func ApplyProfileExtensions(raw []byte, profileName string, extensions map[strin
 	if err = applySequenceExtensions(config, extensions); err != nil {
 		return nil, err
 	}
-	config, err = applyOverrideAndScript(config, profileName, extensions)
+	config, err = applyOverrideAndScript(config, profileName, extensions, deepMerge)
 	if err != nil {
 		return nil, err
 	}
@@ -93,6 +93,18 @@ func ApplyProfileExtensions(raw []byte, profileName string, extensions map[strin
 // ApplyProfileExtensionChain applies profile sequences, global rules, global
 // override/script, then profile override/script.
 func ApplyProfileExtensionChain(raw []byte, profileName string, globalExtensions, profileExtensions map[string]string) ([]byte, error) {
+	return applyProfileExtensionChain(raw, profileName, globalExtensions, profileExtensions, deepMerge, deepMerge)
+}
+
+func ApplyVergeExtensionChain(raw []byte, profileName string, globalExtensions, profileExtensions map[string]string, vergeGlobalOverride bool) ([]byte, error) {
+	globalMerge := deepMerge
+	if vergeGlobalOverride {
+		globalMerge = mergeVergeOverride
+	}
+	return applyProfileExtensionChain(raw, profileName, globalExtensions, profileExtensions, globalMerge, mergeVergeOverride)
+}
+
+func applyProfileExtensionChain(raw []byte, profileName string, globalExtensions, profileExtensions map[string]string, globalMerge, profileMerge func(map[string]any, map[string]any)) ([]byte, error) {
 	config, err := parseProfileConfig(raw)
 	if err != nil {
 		return nil, err
@@ -103,11 +115,11 @@ func ApplyProfileExtensionChain(raw []byte, profileName string, globalExtensions
 	if err = applySequenceExtensions(config, map[string]string{"rules": globalExtensions["rules"]}); err != nil {
 		return nil, fmt.Errorf("应用全局规则失败: %w", err)
 	}
-	config, err = applyOverrideAndScript(config, profileName, globalExtensions)
+	config, err = applyOverrideAndScript(config, profileName, globalExtensions, globalMerge)
 	if err != nil {
 		return nil, fmt.Errorf("应用全局增强失败: %w", err)
 	}
-	config, err = applyOverrideAndScript(config, profileName, profileExtensions)
+	config, err = applyOverrideAndScript(config, profileName, profileExtensions, profileMerge)
 	if err != nil {
 		return nil, fmt.Errorf("应用单配置增强失败: %w", err)
 	}
@@ -149,13 +161,13 @@ func applySequenceExtensions(config map[string]any, extensions map[string]string
 	return nil
 }
 
-func applyOverrideAndScript(config map[string]any, profileName string, extensions map[string]string) (map[string]any, error) {
+func applyOverrideAndScript(config map[string]any, profileName string, extensions map[string]string, merge func(map[string]any, map[string]any)) (map[string]any, error) {
 	if content := strings.TrimSpace(extensions["override"]); content != "" && content != "{}" {
 		var patch map[string]any
 		if err := yaml.Unmarshal([]byte(content), &patch); err != nil {
 			return nil, fmt.Errorf("覆写配置无效: %w", err)
 		}
-		deepMerge(config, patch)
+		merge(config, patch)
 	}
 	if content := strings.TrimSpace(extensions["script"]); content != "" {
 		var err error
@@ -165,6 +177,29 @@ func applyOverrideAndScript(config map[string]any, profileName string, extension
 		}
 	}
 	return config, nil
+}
+
+// Verge 2.5.10 replaces hosts and merges dns one level deep.
+func mergeVergeOverride(config, patch map[string]any) {
+	for key, value := range patch {
+		key = strings.ToLower(key)
+		switch key {
+		case "hosts":
+			config[key] = value
+		case "dns":
+			current, currentOK := config[key].(map[string]any)
+			next, nextOK := value.(map[string]any)
+			if currentOK && nextOK {
+				for field, setting := range next {
+					current[field] = setting
+				}
+			} else {
+				config[key] = value
+			}
+		default:
+			deepMerge(config, map[string]any{key: value})
+		}
+	}
 }
 
 func marshalProfileConfig(config map[string]any) ([]byte, error) {
