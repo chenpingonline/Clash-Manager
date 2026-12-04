@@ -82,6 +82,7 @@ type gateway struct {
 	networkMu          sync.Mutex
 	vergeRelease       vergeReleaseCache
 	profileMu          sync.Mutex
+	profilePreviews    map[string]*profilePreviewTicket
 	ruleImportPreviews map[string]*ruleImportPreview
 	jobMu              sync.Mutex
 	localScanMu        sync.Mutex
@@ -169,6 +170,7 @@ func newGateway(cfg config) *gateway {
 		logs:               logs,
 		settings:           &appsettings.Store{File: cfg.settingsFile},
 		profileJobs:        make(map[string]*profileJob),
+		profilePreviews:    make(map[string]*profilePreviewTicket),
 		profileJobWatchers: make(map[string]map[chan profileJob]struct{}),
 		activeJobs:         make(map[string]string),
 		localScans:         make(map[string]localCandidate),
@@ -459,14 +461,18 @@ func applyConfigWithClient(ctx context.Context, client *mihomo.Client, raw []byt
 // Preserve the authenticated live endpoint before replacing any config files.
 // A Mihomo hot reload does not recreate its Controller or rotate its Secret.
 func (g *gateway) prepareLiveConfig(ctx context.Context, raw []byte) ([]byte, *mihomo.Client, error) {
+	return g.prepareControllerConfig(ctx, raw, true)
+}
+
+func (g *gateway) prepareControllerConfig(ctx context.Context, raw []byte, discover bool) ([]byte, *mihomo.Client, error) {
 	normalized, normalizeErr := configyaml.NormalizeTunDNSHijack(raw)
 	if normalizeErr != nil {
 		return nil, nil, normalizeErr
 	}
 	raw = normalized
 	current := &mihomo.Client{SettingsFile: g.config.settingsFile}
-	verify := func() (*mihomo.Client, error) {
-		client, err := current.Snapshot()
+	verify := func(candidate *mihomo.Client) (*mihomo.Client, error) {
+		client, err := candidate.Snapshot()
 		if err != nil {
 			return nil, err
 		}
@@ -477,11 +483,15 @@ func (g *gateway) prepareLiveConfig(ctx context.Context, raw []byte) ([]byte, *m
 		response.Body.Close()
 		return client, nil
 	}
-	client, err := verify()
+	client, err := verify(current)
 	if err != nil {
-		// Discovery is only a fallback: disk credentials may already be stale.
-		g.syncControllerSettings(ctx)
-		client, err = verify()
+		// Preview can use discovered credentials without updating settings.
+		if discover {
+			g.syncControllerSettings(ctx)
+			client, err = verify(current)
+		} else if temporary, discoveryErr := g.controllerSnapshot(ctx, current); discoveryErr == nil {
+			client, err = verify(temporary)
+		}
 	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("确认当前 Controller 凭据失败: %w", err)
@@ -498,6 +508,21 @@ func (g *gateway) prepareLiveConfig(ctx context.Context, raw []byte) ([]byte, *m
 		return nil, nil, fmt.Errorf("保留 Controller 配置失败: %w", err)
 	}
 	return effective, client, nil
+}
+
+func (g *gateway) controllerSnapshot(ctx context.Context, current *mihomo.Client) (*mihomo.Client, error) {
+	document, err := g.settings.ReadDocument()
+	if err != nil {
+		return nil, err
+	}
+	var status map[string]any
+	if err := g.helperJSON(ctx, http.MethodGet, "/status", nil, &status, 5*time.Second); err != nil {
+		return nil, err
+	}
+	appsettings.SyncController(document, status)
+	address, _ := document["controller"].(string)
+	secret, _ := document["secret"].(string)
+	return current.WithController(address, secret)
 }
 
 func sameConfigFile(file string, raw []byte) bool {
@@ -613,6 +638,17 @@ func (g *gateway) syncStartupConfig(ctx context.Context, raw []byte) (map[string
 }
 
 func (g *gateway) syncStartupConfigWithStage(ctx context.Context, raw []byte, stage func(string, string), forceReload ...bool) (map[string]any, error) {
+	return g.syncStartupCandidate(ctx, raw, stage, startupCandidateOptions{forceReload: len(forceReload) > 0 && forceReload[0]})
+}
+
+type startupCandidateOptions struct {
+	forceReload bool
+	review      *profilePreviewTicket
+	finalize    func() error
+	metadata    map[string]any
+}
+
+func (g *gateway) syncStartupCandidate(ctx context.Context, raw []byte, stage func(string, string), options startupCandidateOptions) (map[string]any, error) {
 	progress := func(name, message string) {
 		if stage != nil {
 			stage(name, message)
@@ -624,12 +660,21 @@ func (g *gateway) syncStartupConfigWithStage(ctx context.Context, raw []byte, st
 	progress("inspect", "正在检查当前启动配置…")
 	activeStarted := time.Now()
 	activeRaw, active, activeErr := g.activeStartupConfig(ctx)
-	raw, client, err := g.prepareLiveConfig(ctx, raw)
+	raw, client, err := g.prepareControllerConfig(ctx, raw, options.review == nil)
 	if err != nil {
 		return nil, err
 	}
+	if review := options.review; review != nil &&
+		(activeErr != nil || review.activeHash != profileRuntimeHash(activeRaw, active) || !bytes.Equal(review.candidate, raw)) {
+		return nil, errProfilePreviewChanged
+	}
 	stages["inspect"] = time.Since(activeStarted).Milliseconds()
-	if activeErr == nil && bytes.Equal(activeRaw, raw) && sameConfigFile(g.config.managedConfigFile, raw) && (len(forceReload) == 0 || !forceReload[0]) {
+	if activeErr == nil && bytes.Equal(activeRaw, raw) && sameConfigFile(g.config.managedConfigFile, raw) && !options.forceReload {
+		if options.finalize != nil {
+			if err := options.finalize(); err != nil {
+				return nil, err
+			}
+		}
 		result := map[string]any{"target": active["path"], "validation": map[string]any{"ok": true, "method": "unchanged", "skipped": true}, "activation": map[string]any{"method": "unchanged"}, "unchanged": true, "durationMs": time.Since(started).Milliseconds(), "stages": stages}
 		log.Printf("启动配置同步跳过 result=unchanged duration=%dms", time.Since(started).Milliseconds())
 		return result, nil
@@ -672,24 +717,40 @@ func (g *gateway) syncStartupConfigWithStage(ctx context.Context, raw []byte, st
 	rollback := func(cause error, runtime bool) error {
 		rollbackCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
+		var recovery error
 		if err := helper.DoJSON(rollbackCtx, http.MethodPost, "/config/rollback", map[string]any{"txId": txID}, nil, 60*time.Second); err != nil {
-			cause = errors.Join(cause, fmt.Errorf("启动配置回滚失败: %w", err))
+			recovery = fmt.Errorf("启动配置回滚失败: %w", err)
 		}
 		if runtime {
 			if restartedForTun {
 				restartErr := g.helperJSON(rollbackCtx, http.MethodPost, "/core/restart-managed", map[string]any{}, nil, 20*time.Second)
-				cause = errors.Join(cause, restartErr)
+				recovery = errors.Join(recovery, restartErr)
 				if restartErr == nil {
 					g.syncControllerSettings(rollbackCtx)
-					cause = errors.Join(cause, g.waitController(rollbackCtx, 12*time.Second))
+					recovery = errors.Join(recovery, g.waitController(rollbackCtx, 12*time.Second))
 				}
 			} else {
-				cause = errors.Join(cause, restoreRuntimeConfigWithClient(client, previous))
+				recovery = errors.Join(recovery, restoreRuntimeConfigWithClient(client, activeRaw))
+				if recovery == nil {
+					recovery = waitControllerWithClient(rollbackCtx, client, 12*time.Second)
+				}
 			}
 		}
-		return cause
+		if recovery != nil {
+			backup, _ := syncResult["backup"].(string)
+			if backup != "" {
+				return errors.Join(cause, fmt.Errorf("恢复失败，上一份配置备份位于 %s: %w", backup, recovery))
+			}
+			return errors.Join(cause, fmt.Errorf("恢复失败: %w", recovery))
+		}
+		return fmt.Errorf("%w（已恢复上一份配置）", cause)
 	}
 
+	if options.review != nil {
+		if effective, ok := syncResult["effectiveContent"].(string); !ok || effective != string(options.review.candidate) {
+			return nil, rollback(errProfilePreviewChanged, false)
+		}
+	}
 	var activation map[string]any
 	progress("activate", "配置校验通过，正在写入启动配置…")
 	activateStarted := time.Now()
@@ -738,9 +799,12 @@ func (g *gateway) syncStartupConfigWithStage(ctx context.Context, raw []byte, st
 	if err := writeAtomicFile(g.config.managedConfigFile, raw); err != nil {
 		return nil, rollback(fmt.Errorf("保存托管配置失败: %w", err), true)
 	}
-	meta := map[string]any{}
-	if body, err := os.ReadFile(g.config.configMetaFile); err == nil {
-		_ = json.Unmarshal(body, &meta)
+	meta := options.metadata
+	if meta == nil {
+		meta = map[string]any{}
+		if body, err := os.ReadFile(g.config.configMetaFile); err == nil {
+			_ = json.Unmarshal(body, &meta)
+		}
 	}
 	now := time.Now().UnixMilli()
 	if _, ok := meta["source"]; !ok {
@@ -761,6 +825,12 @@ func (g *gateway) syncStartupConfigWithStage(ctx context.Context, raw []byte, st
 	if err := writeAtomicFile(g.config.configMetaFile, metaBody); err != nil {
 		restoreFileSnapshot(g.config.managedConfigFile, previous, previousErr == nil)
 		return nil, rollback(fmt.Errorf("保存配置元数据失败: %w", err), true)
+	}
+	if options.finalize != nil {
+		if err := options.finalize(); err != nil {
+			restoreFileSnapshot(g.config.managedConfigFile, previous, previousErr == nil)
+			return nil, rollback(fmt.Errorf("保存活动订阅失败: %w", err), true)
+		}
 	}
 	stages["persist"] = time.Since(persistStarted).Milliseconds()
 	progress("commit", "正在提交安全事务并清理临时文件…")

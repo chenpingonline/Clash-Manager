@@ -31,6 +31,26 @@ type SequenceExtension struct {
 	Delete          []string `yaml:"delete"`
 }
 
+type ProfileScriptLog struct {
+	Level   string `json:"level"`
+	Message string `json:"message"`
+	Line    int    `json:"line,omitempty"`
+}
+
+type ProfileExtensionTrace struct {
+	Scope   string             `json:"scope"`
+	Kind    string             `json:"kind"`
+	Changes []ProfileFieldDiff `json:"changes,omitempty"`
+	Logs    []ProfileScriptLog `json:"logs,omitempty"`
+	Error   string             `json:"error,omitempty"`
+	Line    int                `json:"line,omitempty"`
+}
+
+type ProfileExtensionOptions struct {
+	Observe       func(ProfileExtensionTrace)
+	ScriptTimeout time.Duration
+}
+
 func DefaultExtension(kind string) string {
 	switch kind {
 	case "rules", "proxies", "groups":
@@ -83,7 +103,7 @@ func ApplyProfileExtensions(raw []byte, profileName string, extensions map[strin
 	if err = applySequenceExtensions(config, extensions); err != nil {
 		return nil, err
 	}
-	config, err = applyOverrideAndScript(config, profileName, extensions)
+	config, err = applyOverrideAndScript(config, profileName, "profile", extensions, ProfileExtensionOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -93,21 +113,27 @@ func ApplyProfileExtensions(raw []byte, profileName string, extensions map[strin
 // ApplyProfileExtensionChain applies profile sequences, global rules, global
 // override/script, then profile override/script.
 func ApplyProfileExtensionChain(raw []byte, profileName string, globalExtensions, profileExtensions map[string]string) ([]byte, error) {
+	return ComposeProfileExtensions(raw, profileName, globalExtensions, profileExtensions, ProfileExtensionOptions{})
+}
+
+func ComposeProfileExtensions(raw []byte, profileName string, globalExtensions, profileExtensions map[string]string, options ProfileExtensionOptions) ([]byte, error) {
 	config, err := parseProfileConfig(raw)
 	if err != nil {
 		return nil, err
 	}
-	if err = applySequenceExtensions(config, profileExtensions); err != nil {
-		return nil, err
+	for _, item := range profileSequenceKinds {
+		if err = applySequenceStep(config, profileExtensions[item.kind], "profile", item.kind, item.field, options.Observe); err != nil {
+			return nil, err
+		}
 	}
-	if err = applySequenceExtensions(config, map[string]string{"rules": globalExtensions["rules"]}); err != nil {
+	if err = applySequenceStep(config, globalExtensions["rules"], "global", "rules", "rules", options.Observe); err != nil {
 		return nil, fmt.Errorf("应用全局规则失败: %w", err)
 	}
-	config, err = applyOverrideAndScript(config, profileName, globalExtensions)
+	config, err = applyOverrideAndScript(config, profileName, "global", globalExtensions, options)
 	if err != nil {
 		return nil, fmt.Errorf("应用全局增强失败: %w", err)
 	}
-	config, err = applyOverrideAndScript(config, profileName, profileExtensions)
+	config, err = applyOverrideAndScript(config, profileName, "profile", profileExtensions, options)
 	if err != nil {
 		return nil, fmt.Errorf("应用单配置增强失败: %w", err)
 	}
@@ -125,46 +151,83 @@ func parseProfileConfig(raw []byte) (map[string]any, error) {
 	return config, nil
 }
 
+func ValidateProfileYAML(raw []byte) error {
+	_, err := parseProfileConfig(raw)
+	return err
+}
+
+var profileSequenceKinds = []struct{ kind, field string }{{"rules", "rules"}, {"proxies", "proxies"}, {"groups", "proxy-groups"}}
+
 func applySequenceExtensions(config map[string]any, extensions map[string]string) error {
-	for _, item := range []struct{ kind, field string }{{"rules", "rules"}, {"proxies", "proxies"}, {"groups", "proxy-groups"}} {
-		content := strings.TrimSpace(extensions[item.kind])
-		if content == "" {
-			continue
-		}
-		var extension SequenceExtension
-		if err := yaml.Unmarshal([]byte(content), &extension); err != nil {
-			return fmt.Errorf("%s 增强配置无效: %w", item.kind, err)
-		}
-		if item.kind == "rules" && extension.FindProcessMode != "" {
-			if err := ValidateExtension(item.kind, content); err != nil {
-				return err
-			}
-			config["find-process-mode"] = extension.FindProcessMode
-		}
-		applySequence(config, item.field, extension)
-		if item.kind == "proxies" {
-			updateProxyGroupReferences(config, extension)
+	for _, item := range profileSequenceKinds {
+		if err := applySequenceStep(config, extensions[item.kind], "profile", item.kind, item.field, nil); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func applyOverrideAndScript(config map[string]any, profileName string, extensions map[string]string) (map[string]any, error) {
-	if content := strings.TrimSpace(extensions["override"]); content != "" && content != "{}" {
-		var patch map[string]any
-		if err := yaml.Unmarshal([]byte(content), &patch); err != nil {
-			return nil, fmt.Errorf("覆写配置无效: %w", err)
-		}
-		deepMerge(config, patch)
+func applySequenceStep(config map[string]any, content, scope, kind, field string, observe func(ProfileExtensionTrace)) error {
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return nil
 	}
-	if content := strings.TrimSpace(extensions["script"]); content != "" {
-		var err error
-		config, err = runScript(content, config, profileName)
+	_, err := observeProfileStep(config, scope, kind, observe, func(_ *ProfileExtensionTrace) (map[string]any, error) {
+		var extension SequenceExtension
+		if err := yaml.Unmarshal([]byte(content), &extension); err != nil {
+			return nil, fmt.Errorf("%s 增强配置无效: %w", kind, err)
+		}
+		if kind == "rules" && extension.FindProcessMode != "" {
+			if err := ValidateExtension(kind, content); err != nil {
+				return nil, err
+			}
+			config["find-process-mode"] = extension.FindProcessMode
+		}
+		applySequence(config, field, extension)
+		if kind == "proxies" {
+			updateProxyGroupReferences(config, extension)
+		}
+		return config, nil
+	})
+	return err
+}
+
+func applyOverrideAndScript(config map[string]any, profileName, scope string, extensions map[string]string, options ProfileExtensionOptions) (map[string]any, error) {
+	if content := strings.TrimSpace(extensions["override"]); content != "" && content != "{}" {
+		_, err := observeProfileStep(config, scope, "override", options.Observe, func(_ *ProfileExtensionTrace) (map[string]any, error) {
+			var patch map[string]any
+			if err := yaml.Unmarshal([]byte(content), &patch); err != nil {
+				return nil, fmt.Errorf("覆写配置无效: %w", err)
+			}
+			deepMerge(config, patch)
+			return config, nil
+		})
 		if err != nil {
 			return nil, err
 		}
 	}
+	if content := extensions["script"]; strings.TrimSpace(content) != "" {
+		return observeProfileStep(config, scope, "script", options.Observe, func(trace *ProfileExtensionTrace) (map[string]any, error) {
+			return runScript(content, config, profileName, options.ScriptTimeout, trace)
+		})
+	}
 	return config, nil
+}
+
+func observeProfileStep(config map[string]any, scope, kind string, observe func(ProfileExtensionTrace), apply func(*ProfileExtensionTrace) (map[string]any, error)) (map[string]any, error) {
+	if observe == nil {
+		return apply(nil)
+	}
+	trace := ProfileExtensionTrace{Scope: scope, Kind: kind}
+	before := snapshotProfileFields(config)
+	result, err := apply(&trace)
+	if err != nil {
+		trace.Error = err.Error()
+	} else {
+		trace.Changes = diffProfileFields(before, result)
+	}
+	observe(trace)
+	return result, err
 }
 
 func marshalProfileConfig(config map[string]any) ([]byte, error) {
@@ -270,7 +333,14 @@ func deepMerge(target, patch map[string]any) {
 	}
 }
 
-func runScript(script string, config map[string]any, profileName string) (map[string]any, error) {
+func runScript(script string, config map[string]any, profileName string, timeout time.Duration, trace *ProfileExtensionTrace) (_ map[string]any, err error) {
+	if trace != nil {
+		defer func() {
+			if err != nil {
+				trace.Line = profileScriptErrorLine(err)
+			}
+		}()
+	}
 	if len(script) > MaxExtensionSize {
 		return nil, errors.New("扩展脚本不能超过 1 MiB")
 	}
@@ -279,7 +349,10 @@ func runScript(script string, config map[string]any, profileName string) (map[st
 		return nil, fmt.Errorf("扩展脚本语法错误: %w", err)
 	}
 	vm := goja.New()
-	timer := time.AfterFunc(scriptTimeout, func() { vm.Interrupt("脚本执行超过 5 秒") })
+	if timeout <= 0 {
+		timeout = scriptTimeout
+	}
+	timer := time.AfterFunc(timeout, func() { vm.Interrupt(fmt.Sprintf("脚本执行超过 %g 秒", timeout.Seconds())) })
 	defer timer.Stop()
 	// Match Clash Verge's script contract: scripts receive a plain JSON-backed
 	// JavaScript object. Passing Go maps and slices directly makes nested array
@@ -293,7 +366,23 @@ func runScript(script string, config map[string]any, profileName string) (map[st
 	}
 	console := vm.NewObject()
 	for _, level := range []string{"log", "info", "warn", "error", "debug", "table"} {
-		if err = console.Set(level, func(goja.FunctionCall) goja.Value { return goja.Undefined() }); err != nil {
+		if err = console.Set(level, func(call goja.FunctionCall) goja.Value {
+			if trace != nil && len(trace.Logs) < 64 {
+				var parts []string
+				for _, arg := range call.Arguments[:min(8, len(call.Arguments))] {
+					message := "[object]"
+					if _, object := arg.(*goja.Object); !object {
+						message = arg.String()
+					}
+					parts = append(parts, strings.ToValidUTF8(message[:min(512, len(message))], "�"))
+				}
+				trace.Logs = append(trace.Logs, ProfileScriptLog{
+					Level: level, Message: strings.Join(parts, " "),
+					Line: profileScriptStackLine(vm.CaptureCallStack(8, nil)),
+				})
+			}
+			return goja.Undefined()
+		}); err != nil {
 			return nil, fmt.Errorf("准备扩展脚本控制台失败: %w", err)
 		}
 	}
@@ -328,4 +417,25 @@ func runScript(script string, config map[string]any, profileName string) (map[st
 		return nil, errors.New("扩展脚本 main 必须返回配置对象")
 	}
 	return output, nil
+}
+
+func profileScriptErrorLine(err error) int {
+	var syntaxError *goja.CompilerSyntaxError
+	if errors.As(err, &syntaxError) && syntaxError.File != nil {
+		return syntaxError.File.Position(syntaxError.Offset).Line
+	}
+	var stack interface{ Stack() []goja.StackFrame }
+	if errors.As(err, &stack) {
+		return profileScriptStackLine(stack.Stack())
+	}
+	return 0
+}
+
+func profileScriptStackLine(stack []goja.StackFrame) int {
+	for _, frame := range stack {
+		if position := frame.Position(); position.Filename == "profile-extension.js" {
+			return position.Line
+		}
+	}
+	return 0
 }

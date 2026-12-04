@@ -184,7 +184,7 @@ func TestScheduledProfileUpdateAfterUserAgentChange(t *testing.T) {
 		requests <- r.Header.Clone()
 		w.Header().Set("ETag", "old")
 		w.Header().Set("Last-Modified", "Wed, 18 Nov 2026 12:00:00 GMT")
-		_, _ = io.WriteString(w, "# "+r.UserAgent())
+		_, _ = io.WriteString(w, "# "+r.UserAgent()+"\nmode: rule\n")
 	}))
 	defer remote.Close()
 	root := t.TempDir()

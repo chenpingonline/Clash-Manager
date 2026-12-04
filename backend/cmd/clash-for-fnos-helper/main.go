@@ -204,10 +204,12 @@ func (h *helper) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		result, err = h.deleteIndependentListeners(body)
 	case "/config/compose":
 		result, err = h.composeUserSettings(body)
+	case "/config/preview":
+		result, err = h.previewConfig(r.Context(), rawStringField(body, "content"))
 	case "/config/rule-asset":
 		result, err = h.saveRuleAsset(body)
 	case "/config/sync":
-		result, err = h.prepareStartupConfig(r.Context(), stringField(body, "content"), !boolField(body, "skipValidation"))
+		result, err = h.prepareStartupConfig(r.Context(), rawStringField(body, "content"), !boolField(body, "skipValidation"))
 	case "/config/activate":
 		result, err = h.activateConfig(r.Context(), stringField(body, "txId"))
 	case "/config/validate":
@@ -317,8 +319,11 @@ type apiError struct {
 func (e *apiError) Error() string           { return e.message }
 func fail(status int, message string) error { return &apiError{status: status, message: message} }
 func stringField(body map[string]any, key string) string {
+	return strings.TrimSpace(rawStringField(body, key))
+}
+func rawStringField(body map[string]any, key string) string {
 	value, _ := body[key].(string)
-	return strings.TrimSpace(value)
+	return value
 }
 func boolField(body map[string]any, key string) bool { value, _ := body[key].(bool); return value }
 func decodeBody(w http.ResponseWriter, r *http.Request, target any) bool {

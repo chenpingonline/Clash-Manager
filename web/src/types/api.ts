@@ -203,6 +203,40 @@ export interface ProfileItem {
   lastDownload?: DownloadInfo
 }
 
+export interface ProfileFieldDiff {
+  field: string
+  added: string[]
+  removed: string[]
+  modified: string[]
+  addedCount: number
+  removedCount: number
+  modifiedCount: number
+  orderChanged: boolean
+}
+
+export interface ProfilePreviewStep {
+  kind: ProfileExtensionKind
+  scope: 'global' | 'profile'
+  source: string
+  line?: number
+  error?: string
+  changes?: ProfileFieldDiff[]
+  logs?: { level: string; message: string; line?: number }[]
+}
+
+export interface ProfilePreview {
+  id?: string
+  name: string
+  activePath?: string
+  activeName?: string
+  candidate?: string
+  changes?: ProfileFieldDiff[]
+  steps?: ProfilePreviewStep[]
+  validation?: { ok: boolean; durationMs: number }
+  problem?: string
+  problemStage?: string
+}
+
 export interface DownloadInfo {
   method?: string
   status?: number

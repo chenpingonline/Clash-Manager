@@ -65,6 +65,19 @@ func (c *Client) Snapshot() (*Client, error) {
 	return &Client{HTTPClient: c.HTTPClient, settings: &settings}, nil
 }
 
+// WithController returns a session with temporary discovered credentials.
+func (c *Client) WithController(address, secret string) (*Client, error) {
+	settings, err := c.LoadSettings()
+	if err != nil {
+		return nil, err
+	}
+	if address != "" {
+		settings.Controller = address
+	}
+	settings.Secret = secret
+	return &Client{HTTPClient: c.HTTPClient, settings: &settings}, nil
+}
+
 func (c *Client) LoadSettings() (Settings, error) {
 	if c.settings != nil {
 		return *c.settings, nil

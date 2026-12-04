@@ -8,12 +8,13 @@ import BaseModal from '@/components/BaseModal.vue'
 import ConfigErrorNotice from '@/components/ConfigErrorNotice.vue'
 import { describeConfigError } from '@/services/config-error'
 import ProfileExtensionEditor from '@/components/ProfileExtensionEditor.vue'
+import ProfilePreviewModal from '@/components/ProfilePreviewModal.vue'
 import RuleImportModal from '@/components/RuleImportModal.vue'
 import { api, errorMessage, isAbortError, jsonRequest } from '@/services/api'
 import { formatBytes, formatTime, normalizeSubscriptionInfo } from '@/services/format'
 import { streamProfileJob } from '@/services/profile-jobs'
 import { dismissConfigErrors, notify } from '@/services/toast'
-import type { LocalConfigCandidate, LocalDiscoveryResponse, LocalRuntime, ProfileExtensionKind, ProfileItem, ProfileJob, ProfilesResponse } from '@/types/api'
+import type { LocalConfigCandidate, LocalDiscoveryResponse, LocalRuntime, ProfileExtensionKind, ProfileItem, ProfileJob, ProfilePreviewStep, ProfilesResponse } from '@/types/api'
 
 import { runtime } from '@/services/runtime'
 import { useCoreHealth } from '@/composables/useCoreHealth'
@@ -26,6 +27,7 @@ const profileJobs = reactive<Record<string, ProfileJob>>({})
 const extensionProfile = ref<ProfileItem | null>(null), extensionKind = ref<ProfileExtensionKind | null>(null)
 const extensionGlobal = ref(false)
 const ruleImportOpen = ref(false), ruleImportProfile = ref<ProfileItem | null>(null)
+const previewProfile = ref<ProfileItem | null>(null)
 function openRuleImport(item?: ProfileItem) {
   closeEditMenu()
   ruleImportProfile.value = item || null
@@ -178,10 +180,10 @@ async function importNas(candidate: LocalConfigCandidate, apply: boolean) {
   catch (cause) { notify(errorMessage(cause), true) }
   finally { busyId.value = '' }
 }
-async function runProfileJob(item: ProfileItem, operation: 'update' | 'activate') {
-  busyId.value = `${operation}-${item.id}`
+async function update(item: ProfileItem) {
+  busyId.value = `update-${item.id}`
   try {
-    let job = await api<ProfileJob>(`/api/profiles/${item.id}/${operation}`, { method: 'POST' })
+    let job = await api<ProfileJob>(`/api/profiles/${item.id}/update`, { method: 'POST' })
     if (!job.jobId) throw new Error('未获取到后台任务')
     profileJobs[item.id] = job
     const controller = new AbortController()
@@ -189,15 +191,10 @@ async function runProfileJob(item: ProfileItem, operation: 'update' | 'activate'
     job = await streamProfileJob(job.jobId, next => { if (alive) profileJobs[item.id] = next }, controller.signal)
     if (job.state === 'failed') {
       profileJobs[item.id] = { ...job, message: job.error ? `${job.message || '操作失败'}：${job.error}` : job.message }
-      throw new Error(job.error || (operation === 'update' ? '订阅更新失败' : '配置应用失败'))
+      throw new Error(job.error || '订阅更新失败')
     }
-    if (operation === 'update') {
-      const dl = job.result?.lastDownload
-      notify(dl?.unchanged ? `订阅没有变化 · ${Number(dl.durationMs || 0)} ms` : dl?.label ? `订阅更新完成 · ${dl.label} · ${Number(dl.durationMs || 0)} ms` : '订阅配置已安全更新')
-    } else {
-      dismissConfigErrors()
-      notify(job.result?.unchanged ? '配置内容没有变化，已跳过重复应用' : `配置已应用并同步到 ${job.result?.target || '启动配置'} · ${Number(job.result?.durationMs || 0)} ms`)
-    }
+    const dl = job.result?.lastDownload
+    notify(dl?.unchanged ? `订阅没有变化 · ${Number(dl.durationMs || 0)} ms` : dl?.label ? `订阅更新完成 · ${dl.label} · ${Number(dl.durationMs || 0)} ms` : '订阅配置已安全更新')
     window.setTimeout(() => { if (profileJobs[item.id]?.jobId === job.jobId) delete profileJobs[item.id] }, 1800)
   } catch (cause) { if (!isAbortError(cause)) notify(errorMessage(cause), true) }
   finally { jobControllers.delete(item.id); busyId.value = ''; await loadProfiles() }
@@ -207,8 +204,22 @@ async function extensionSaved() {
   if (id) delete profileJobs[id]
   await loadProfiles()
 }
-function update(item: ProfileItem) { return runProfileJob(item, 'update') }
-function activate(item: ProfileItem) { return runProfileJob(item, 'activate') }
+async function previewApplied() {
+  if (previewProfile.value) delete profileJobs[previewProfile.value.id]
+  previewProfile.value = null
+  dismissConfigErrors()
+  notify('配置已应用')
+  await loadProfiles()
+}
+function editPreviewStep(step: ProfilePreviewStep) {
+  const item = previewProfile.value
+  previewProfile.value = null
+  if (step.scope === 'profile' && item) {
+    openExtension(item, step.kind)
+  } else if (step.kind === 'rules' || step.kind === 'override' || step.kind === 'script') {
+    openGlobalExtension(step.kind)
+  }
+}
 async function remove(item: ProfileItem) {
   if (!confirm(t('确定删除这个配置吗？'))) return
   try { await api(`/api/profiles/${item.id}`, { method: 'DELETE' }); notify('已删除'); await loadProfiles() }
@@ -258,7 +269,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="actions">
             <button v-if="item.type === 'remote'" class="ghost small" :disabled="Boolean(busyId)" @click="update(item)">{{ t(busyId === `update-${item.id}` ? '处理中…' : '更新') }}</button>
-            <button class="success small" :disabled="Boolean(busyId)" @click="activate(item)">{{ t(busyId === `activate-${item.id}` ? '应用中…' : item.current ? '重新应用' : '应用') }}</button>
+            <button class="success small" :disabled="Boolean(busyId)" @click="previewProfile = item">{{ t('预览并应用配置') }}</button>
             <div class="profile-edit-menu">
               <button type="button" class="ghost small profile-edit-trigger" :aria-label="t('更多操作 · {arg0}', { arg0: item.name })" aria-haspopup="menu" :aria-expanded="openEditMenuId === item.id" @click="toggleEditMenu(item)">
                 <span>{{ t("更多") }}</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m5 6 3 3 3-3" /></svg>
@@ -342,6 +353,7 @@ onBeforeUnmount(() => {
   <BaseModal :open="modal === 'file'" :title="t('从当前电脑导入 YAML')" @close="modal = null"><div class="hint" style="margin-bottom:12px">{{ t("这里选择的是当前浏览器所在电脑上的文件；服务端本机配置请使用页面底部的自动扫描。") }}</div><div class="field"><label for="profile-file-name">{{ t("名称") }}</label><input id="profile-file-name" v-model="fileName"></div><div class="field" style="margin-top:10px"><label for="profile-file-input">{{ t("选择文件") }}</label><input id="profile-file-input" type="file" accept=".yaml,.yml,.txt" @change="selectedFile = ($event.target as HTMLInputElement).files?.[0] || null"></div><div class="actions" style="margin-top:16px"><button :disabled="busyId === 'file'" @click="importFile">{{ t(busyId === 'file' ? '处理中…' : '导入') }}</button><button class="ghost" @click="modal = null">{{ t("取消") }}</button></div></BaseModal>
   <ProfileExtensionEditor :open="Boolean(extensionKind && (extensionGlobal || extensionProfile))" :profile="extensionProfile" :kind="extensionKind" :global="extensionGlobal" @saved="extensionSaved" @close="closeExtension" />
   <RuleImportModal :open="ruleImportOpen" :profile="ruleImportProfile" @close="ruleImportOpen = false" @saved="loadProfiles" />
+  <ProfilePreviewModal :profile="previewProfile" @close="previewProfile = null" @applied="previewApplied" @edit="editPreviewStep" />
 </template>
 
 <style scoped>
