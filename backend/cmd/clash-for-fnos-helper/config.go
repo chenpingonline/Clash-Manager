@@ -824,7 +824,14 @@ func (h *helper) proxyGroupOrder() (map[string]any, error) {
 }
 
 func (h *helper) validateConfig(ctx context.Context, candidate, target string) error {
-	proc := h.primary()
+	binary, dir := h.validationRuntime(h.primary(), target)
+	if _, err := os.Stat(binary); err != nil {
+		return nil
+	}
+	return runConfigTest(ctx, binary, dir, candidate)
+}
+
+func (h *helper) validationRuntime(proc *processInfo, target string) (string, string) {
 	binary := h.config.managedCore
 	dir := filepath.Dir(target)
 	if proc != nil && proc.Exe != "" {
@@ -833,13 +840,19 @@ func (h *helper) validateConfig(ctx context.Context, candidate, target string) e
 			dir = proc.ConfigDir
 		}
 	}
-	if _, err := os.Stat(binary); err != nil {
-		return nil
-	}
+	return binary, dir
+}
+
+func runConfigTest(ctx context.Context, binary, dir, candidate string) error {
 	command := exec.CommandContext(ctx, binary, "-t", "-d", dir, "-f", candidate)
+	command.Dir = filepath.Dir(candidate)
 	out, err := command.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("Mihomo 配置校验失败: %s", strings.TrimSpace(string(out)))
+		detail := strings.TrimSpace(string(out))
+		if detail == "" {
+			return fmt.Errorf("Mihomo 配置校验失败: %w", err)
+		}
+		return fmt.Errorf("Mihomo 配置校验失败: %s", detail)
 	}
 	return nil
 }
@@ -848,30 +861,9 @@ func (h *helper) prepareConfig(ctx context.Context, content string) (map[string]
 }
 
 func (h *helper) prepareConfigCandidate(ctx context.Context, content string, validate, validationRequired bool) (map[string]any, error) {
-	if strings.TrimSpace(content) == "" || len(content) > maxBody || strings.IndexByte(content, 0) >= 0 {
-		return nil, fail(400, "配置内容无效")
-	}
-	normalized, err := configyaml.NormalizeTunDNSHijack([]byte(content))
+	content, target, proc, err := h.normalizeConfigCandidate(content)
 	if err != nil {
-		return nil, fail(400, err.Error())
-	}
-	content = string(normalized)
-	if _, err := configyaml.TunDNSRequirements(normalized); err != nil {
-		return nil, fail(409, err.Error())
-	}
-	proc := h.primary()
-	target := h.config.managedConfig
-	if proc != nil && proc.ConfigPath != "" {
-		target = proc.ConfigPath
-	}
-	if !filepath.IsAbs(target) {
-		return nil, fail(409, "Mihomo 配置路径不安全")
-	}
-	if strings.Contains(content, "clash-manager-independent:") {
-		previous, _ := os.ReadFile(target)
-		if err := validateNetworkPorts(content, string(previous), proc == nil); err != nil {
-			return nil, err
-		}
+		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
 		return nil, err
@@ -919,6 +911,60 @@ func (h *helper) prepareConfigCandidate(ctx context.Context, content string, val
 	previous, _ := os.ReadFile(target)
 	return map[string]any{"ok": true, "txId": id, "target": target, "backup": nullable(backup), "validation": validation, "effectiveContent": content,
 		"managed": proc != nil && proc.Managed, "tunEnabled": yamlNestedBoolean(content, "tun", "enable", false), "previousTunEnabled": yamlNestedBoolean(string(previous), "tun", "enable", false)}, nil
+}
+
+func (h *helper) normalizeConfigCandidate(content string) (string, string, *processInfo, error) {
+	if strings.TrimSpace(content) == "" || len(content) > maxBody || strings.IndexByte(content, 0) >= 0 {
+		return "", "", nil, fail(400, "配置内容无效")
+	}
+	normalized, err := configyaml.NormalizeTunDNSHijack([]byte(content))
+	if err != nil {
+		return "", "", nil, fail(400, err.Error())
+	}
+	content = string(normalized)
+	if _, err := configyaml.TunDNSRequirements(normalized); err != nil {
+		return "", "", nil, fail(409, err.Error())
+	}
+	proc := h.primary()
+	target := h.config.managedConfig
+	if proc != nil && proc.ConfigPath != "" {
+		target = proc.ConfigPath
+	}
+	if !filepath.IsAbs(target) {
+		return "", "", nil, fail(409, "Mihomo 配置路径不安全")
+	}
+	if strings.Contains(content, "clash-manager-independent:") {
+		previous, _ := os.ReadFile(target)
+		if err := validateNetworkPorts(content, string(previous), proc == nil); err != nil {
+			return "", "", nil, err
+		}
+	}
+	return content, target, proc, nil
+}
+
+func (h *helper) previewConfig(ctx context.Context, content string) (map[string]any, error) {
+	content, target, proc, err := h.normalizeConfigCandidate(content)
+	if err != nil {
+		return nil, err
+	}
+	binary, dir := h.validationRuntime(proc, target)
+	if _, err := os.Stat(binary); err != nil {
+		return nil, fmt.Errorf("无法执行 Mihomo 配置校验，Core 不可用: %w", err)
+	}
+	work, err := os.MkdirTemp("", "clash-config-preview-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(work)
+	candidate := filepath.Join(work, "preview.yaml")
+	if err := os.WriteFile(candidate, []byte(content), 0o600); err != nil {
+		return nil, err
+	}
+	started := time.Now()
+	if err := runConfigTest(ctx, binary, dir, candidate); err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "method": "mihomo-test", "durationMs": time.Since(started).Milliseconds()}, nil
 }
 
 func (h *helper) validateConfigTransaction(ctx context.Context, id string) (map[string]any, error) {

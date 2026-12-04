@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/chenpingonline/Clash-Manager/backend/internal/configyaml"
+	"github.com/chenpingonline/Clash-Manager/backend/internal/runtimeenv"
 	"gopkg.in/yaml.v3"
 )
 
@@ -199,7 +200,19 @@ func (h *helper) composeUserSettings(input map[string]any) (map[string]any, erro
 	config := scopeConfig(store, scope)
 	delete(settings, configyaml.IndependentListenersKey)
 	delete(settings, independentProfilesKey)
-	content, err := configyaml.MergeOverrides([]byte(stringField(input, "content")), settings)
+	raw := []byte(rawStringField(input, "content"))
+	// A fresh Bridge installation needs an in-container listener reachable
+	// through Docker's published port, even when a subscription omits it.
+	if _, configured := settings["allow-lan"]; !configured && runtimeenv.Docker() && runtimeenv.Value("APP_NETWORK_SCOPE", "container") != "host" {
+		var source map[string]any
+		if err := yaml.Unmarshal(raw, &source); err != nil {
+			return nil, fmt.Errorf("合并用户设置失败: %w", err)
+		}
+		if _, specified := source["allow-lan"]; !specified {
+			settings["allow-lan"] = true
+		}
+	}
+	content, err := configyaml.MergeOverrides(raw, settings)
 	if err != nil {
 		return nil, fmt.Errorf("合并用户设置失败: %w", err)
 	}

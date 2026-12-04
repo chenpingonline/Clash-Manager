@@ -322,6 +322,10 @@ func (g *gateway) handleProfilesAPI(w http.ResponseWriter, r *http.Request, requ
 		kind := strings.TrimPrefix(operation, "extensions/")
 		return g.handleProfileExtensionAPI(w, r, id, kind)
 	}
+	if hasOperation && r.Method == http.MethodPost && (operation == "preview" || operation == "apply-preview") {
+		g.handleProfilePreview(w, r, id, operation)
+		return true
+	}
 	if hasOperation && r.Method == http.MethodPost && (operation == "update" || operation == "update-activate" || operation == "activate" || operation == "apply-system") {
 		g.profileMu.Lock()
 		state, err := g.readProfiles()
@@ -687,6 +691,9 @@ func (g *gateway) downloadProfile(ctx context.Context, item *profile) ([]byte, m
 	if len(strings.TrimSpace(string(body))) == 0 || strings.IndexByte(string(body), 0) >= 0 {
 		return nil, nil, nil, nil, false, errors.New("订阅返回为空或不是文本 YAML")
 	}
+	if err := configyaml.ValidateProfileYAML(body); err != nil {
+		return nil, nil, nil, nil, false, fmt.Errorf("订阅下载内容无效: %w", err)
+	}
 	item.ETag = response.Header.Get("ETag")
 	item.LastModified = response.Header.Get("Last-Modified")
 	info := parseSubscriptionInfo(response.Header.Get("subscription-userinfo"))
@@ -785,38 +792,39 @@ func (g *gateway) updateProfileLocked(ctx context.Context, state *profileState, 
 }
 
 func (g *gateway) activateProfileLocked(ctx context.Context, state *profileState, item *profile, syncStartup bool, stage func(string, string)) (map[string]any, error) {
+	return g.activateReviewedProfileLocked(ctx, state, item, syncStartup, stage, nil)
+}
+
+func (g *gateway) activateReviewedProfileLocked(ctx context.Context, state *profileState, item *profile, syncStartup bool, stage func(string, string), review *profilePreviewTicket) (map[string]any, error) {
 	if stage != nil {
 		stage("reading", "读取配置…")
 	}
-	content, err := os.ReadFile(filepath.Join(g.config.profileDir, item.ID+".yaml"))
-	if errors.Is(err, os.ErrNotExist) && (item.Type == "" || item.Type == "remote") {
-		content, _, err = g.updateProfileLocked(ctx, state, item, false, stage)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if stage != nil {
-		stage("enhancing", "正在合并配置增强与全局增强…")
-	}
-	content, err = g.independentProfileContent(item, content)
-	if err != nil {
-		return nil, err
+	var content []byte
+	var err error
+	if review != nil {
+		content = review.enhanced
+	} else {
+		content, err = os.ReadFile(filepath.Join(g.config.profileDir, item.ID+".yaml"))
+		if errors.Is(err, os.ErrNotExist) && (item.Type == "" || item.Type == "remote") {
+			content, _, err = g.updateProfileLocked(ctx, state, item, false, stage)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if stage != nil {
+			stage("enhancing", "正在合并配置增强与全局增强…")
+		}
+		content, err = g.independentProfileContent(item, content)
+		if err != nil {
+			return nil, err
+		}
 	}
 	g.networkMu.Lock()
 	defer g.networkMu.Unlock()
-	enabled, dns, err := g.dnsSettings()
+	content, err = g.composeProfileRuntime(ctx, item, content)
 	if err != nil {
 		return nil, err
 	}
-	var composed map[string]any
-	if err = g.helperJSON(ctx, http.MethodPost, "/config/compose", map[string]any{"content": string(content), "dnsOverrideEnabled": enabled, "dns": dns, "listenerScope": "profile:" + item.ID}, &composed, 10*time.Second); err != nil {
-		return nil, err
-	}
-	effective, ok := composed["content"].(string)
-	if !ok || strings.TrimSpace(effective) == "" {
-		return nil, errors.New("合并用户设置后配置为空")
-	}
-	content = []byte(effective)
 	if stage != nil {
 		stage("applying", "准备进入安全应用流程…")
 	}
@@ -840,28 +848,51 @@ func (g *gateway) activateProfileLocked(ctx context.Context, state *profileState
 		return nil, previousMetaErr
 	}
 	meta["source"], meta["sourceId"], meta["sourceName"] = "profile", item.ID, item.Name
-	metaBody, _ := json.MarshalIndent(meta, "", "  ")
-	if err := writeAtomicFile(g.config.configMetaFile, metaBody); err != nil {
-		return nil, err
-	}
+	finalize := func() error { return g.persistActiveProfile(state, item, review) }
 	var result map[string]any
 	if syncStartup {
-		result, err = g.syncStartupConfigWithStage(ctx, content, stage, previousScope != "profile:"+item.ID)
+		result, err = g.syncStartupCandidate(ctx, content, stage, startupCandidateOptions{
+			forceReload: previousScope != "profile:"+item.ID, review: review, finalize: finalize, metadata: meta,
+		})
 	} else {
-		err = g.saveAndApplyConfig(ctx, content)
+		metaBody, _ := json.MarshalIndent(meta, "", "  ")
+		if err = writeAtomicFile(g.config.configMetaFile, metaBody); err == nil {
+			if err = g.saveAndApplyConfig(ctx, content); err == nil {
+				err = finalize()
+			}
+		}
 	}
 	if err != nil {
-		restoreFileSnapshot(g.config.configMetaFile, previousMeta, previousMetaErr == nil)
+		if !errors.Is(err, errProfilePreviewChanged) {
+			restoreFileSnapshot(g.config.configMetaFile, previousMeta, previousMetaErr == nil)
+		}
 		return nil, err
 	}
 	g.rulesChanged()
+	return result, nil
+}
+
+func (g *gateway) persistActiveProfile(state *profileState, item *profile, review *profilePreviewTicket) error {
+	previous, previousCurrent := *item, state.Current
+	cachePath := filepath.Join(g.config.profileDir, item.ID+".yaml")
+	if review != nil && review.downloaded != nil {
+		if err := writeAtomicFile(cachePath, review.downloaded); err != nil {
+			return err
+		}
+		hash := sha256.Sum256(review.downloaded)
+		item.ContentSHA256, item.UpdatedAt = hex.EncodeToString(hash[:]), time.Now().UnixMilli()
+	}
 	current := item.ID
 	state.Current = &current
 	item.LastError = nil
 	if err := g.writeProfiles(*state); err != nil {
-		return nil, err
+		*item, state.Current = previous, previousCurrent
+		if review != nil && review.downloaded != nil {
+			return errors.Join(err, os.Remove(cachePath))
+		}
+		return err
 	}
-	return result, nil
+	return nil
 }
 
 func snapshotProfileJob(job *profileJob) profileJob {
@@ -1414,19 +1445,9 @@ func (g *gateway) handleLocalConfigAPI(w http.ResponseWriter, r *http.Request, r
 }
 
 func (g *gateway) independentProfileContent(item *profile, content []byte) ([]byte, error) {
-	extensions, err := g.readProfileExtensions(item.ID)
+	inputs, err := g.readProfileExtensionInputs(item)
 	if err != nil {
-		return nil, fmt.Errorf("读取订阅增强失败: %w", err)
+		return nil, err
 	}
-	globalExtensions, err := g.readProfileExtensions("_global")
-	if err != nil {
-		return nil, fmt.Errorf("读取全局增强失败: %w", err)
-	}
-	if len(extensions) > 0 || len(globalExtensions) > 0 {
-		content, err = configyaml.ApplyProfileExtensionChain(content, item.Name, globalExtensions, extensions)
-		if err != nil {
-			return nil, fmt.Errorf("应用配置增强失败: %w", err)
-		}
-	}
-	return content, nil
+	return inputs.compose(content, item, nil)
 }

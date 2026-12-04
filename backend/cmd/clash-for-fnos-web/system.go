@@ -872,18 +872,18 @@ func defaultDNSSettings() map[string]any {
 }
 
 func (g *gateway) dnsSettings() (bool, map[string]any, error) {
-	enabled := false
 	dns := defaultDNSSettings()
-	err := g.settings.WithDocument(func(document map[string]any) error {
-		enabled, _ = document["dnsOverrideEnabled"].(bool)
-		if stored, ok := document["dnsOverrideSettings"].(map[string]any); ok {
-			for key, value := range stored {
-				dns[key] = value
-			}
+	document, err := g.settings.ReadDocument()
+	if err != nil {
+		return false, dns, err
+	}
+	enabled, _ := document["dnsOverrideEnabled"].(bool)
+	if stored, ok := document["dnsOverrideSettings"].(map[string]any); ok {
+		for key, value := range stored {
+			dns[key] = value
 		}
-		return nil
-	})
-	return enabled, dns, err
+	}
+	return enabled, dns, nil
 }
 
 func (g *gateway) networkSettings(w http.ResponseWriter, r *http.Request) {
