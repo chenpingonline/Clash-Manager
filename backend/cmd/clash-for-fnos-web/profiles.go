@@ -265,12 +265,17 @@ func (g *gateway) handleProfilesAPI(w http.ResponseWriter, r *http.Request, requ
 			writeJSON(w, 413, map[string]string{"error": "配置内容无效或过大"})
 			return true
 		}
+		content, err := normalizeSubscriptionContent(r.Context(), []byte(body.Content))
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": "订阅内容需要转换为 Clash 配置但失败: " + err.Error()})
+			return true
+		}
 		g.profileMu.Lock()
 		defer g.profileMu.Unlock()
 		state, err := g.readProfiles()
 		item := &profile{ID: newHexID(6), Name: strings.TrimSpace(body.Name), Type: "local", UpdatedAt: time.Now().UnixMilli()}
 		if err == nil {
-			err = writeAtomicFile(filepath.Join(g.config.profileDir, item.ID+".yaml"), []byte(body.Content))
+			err = writeAtomicFile(filepath.Join(g.config.profileDir, item.ID+".yaml"), content)
 		}
 		if err == nil {
 			state.Items = append(state.Items, item)
@@ -749,6 +754,12 @@ func (g *gateway) updateProfileLocked(ctx context.Context, state *profileState, 
 			stage("reading", "正在读取本地配置…")
 		}
 		content, err = os.ReadFile(profilePath)
+	}
+	if err == nil && changed {
+		if stage != nil {
+			stage("convert", "正在将订阅内容转换为 Clash 配置…")
+		}
+		content, err = normalizeSubscriptionContent(ctx, content)
 	}
 	if err == nil && stage != nil {
 		stage("compare", "下载完成，正在检查配置是否变化…")
@@ -1361,6 +1372,11 @@ func (g *gateway) handleLocalConfigAPI(w http.ResponseWriter, r *http.Request, r
 	raw, err := g.readLocalCandidate(r.Context(), candidate)
 	if err != nil {
 		writeJSON(w, 403, map[string]string{"error": err.Error()})
+		return true
+	}
+	raw, err = normalizeSubscriptionContent(r.Context(), raw)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": "订阅内容需要转换为 Clash 配置但失败: " + err.Error()})
 		return true
 	}
 	g.profileMu.Lock()
